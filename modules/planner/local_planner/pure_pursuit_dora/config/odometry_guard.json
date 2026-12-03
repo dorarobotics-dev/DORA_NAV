@@ -1,0 +1,6 @@
+{
+  "expected_frame_id": "g1_odom",
+  "expected_child_frame_id": "g1_base",
+  "max_age_ms": 500,
+  "allowed_validation_scopes": ["synthetic_offline"]
+}

@@ -1,0 +1,11 @@
+# Candidate SDK2 binding; verify topic/type, body reference and velocity frame
+# against the actual G1 firmware before choosing body or odom below.
+source: sdk2
+frame_id: g1_odom
+child_frame_id: g1_base
+velocity_frame: unknown
+sample_timeout_s: 0.5
+sdk2:
+  topic: rt/odommodestate
+  network_interface: ""
+  domain_id: 0

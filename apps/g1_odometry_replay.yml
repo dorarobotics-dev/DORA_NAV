@@ -1,0 +1,13 @@
+# SYNTHETIC_OFFLINE. Actual Dora nodes; no DDS or physical robot connection.
+nodes:
+  - id: unitree_g1_odometry
+    path: ../build/modules/chassis/unitree_g1_dora_node/g1_odometry_dora_node
+    args: --config ../modules/chassis/unitree_g1_dora_node/config/replay.yaml
+    inputs:
+      tick: dora/timer/millis/50
+    outputs: [Odometry, status]
+  - id: odometry_logger
+    path: ../build/modules/chassis/unitree_g1_dora_node/odometry_logger_dora_node
+    inputs:
+      Odometry: unitree_g1_odometry/Odometry
+      status: unitree_g1_odometry/status

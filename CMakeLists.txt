@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.10)
 project(NavigationFramework)
+include(CTest)
 
 # ── 全局编译设置 ──────────────────────────────────────────────
 set(CMAKE_CXX_STANDARD 17)
@@ -36,6 +37,7 @@ find_package(Threads REQUIRED)
 # ── 子模块编译开关 ────────────────────────────────────────────
 option(BUILD_DRIVER             "Build driver node"                 ON)
 option(BUILD_CHASSIS            "Build chassis node"                ON)
+option(BUILD_G1_ODOMETRY        "Build read-only Unitree G1 odometry node" OFF)
 option(BUILD_LOCALIZATION       "Build localization node"           ON)
 option(BUILD_MAPPING            "Build mapping node"                ON)
 option(BUILD_GLOBAL_PLANNER     "Build global planner node"         ON)
@@ -53,6 +55,9 @@ endif()
 if(BUILD_CHASSIS)
     # add_subdirectory(modules/chassis/dora_mickrobot)
     add_subdirectory(modules/chassis/ranger_dora_node)
+    if(BUILD_G1_ODOMETRY)
+        add_subdirectory(modules/chassis/unitree_g1_dora_node)
+    endif()
 endif()
 
 if(BUILD_LOCALIZATION)

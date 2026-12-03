@@ -1,0 +1,33 @@
+# SYNTHETIC_OFFLINE only: real native Dora nodes, replay data, and a logging sink.
+# This does not establish a G1 model, hardware behavior, or arrival acceptance.
+# No robot actuation node or SDK interface is connected.
+# Set CONTROL_REPLAY_LOG_FILE to a writable absolute path before running:
+# CONTROL_REPLAY_LOG_FILE=/tmp/g1-control-replay.jsonl dora run apps/g1_odometry_control_replay.yml --stop-after 2s
+nodes:
+  - id: unitree_g1_odometry
+    path: ../build/modules/chassis/unitree_g1_dora_node/g1_odometry_dora_node
+    args: --config ../modules/chassis/unitree_g1_dora_node/config/replay.yaml
+    inputs:
+      tick: dora/timer/millis/50
+    outputs: [Odometry, status]
+  - id: control_path
+    path: ../build/modules/chassis/unitree_g1_dora_node/g1_control_replay_fixture
+    args: --path
+    inputs:
+      tick: dora/timer/millis/20
+    outputs: [path]
+  - id: pure_pursuit
+    path: ../build/modules/planner/local_planner/pure_pursuit_dora/pure_pursuit_dora_node
+    args: --state-config ../modules/planner/local_planner/pure_pursuit_dora/config/odometry_guard.json
+    inputs:
+      navigation_state: unitree_g1_odometry/Odometry
+      state_status: unitree_g1_odometry/status
+      path: control_path/path
+      timer: dora/timer/millis/50
+    outputs: [cmd_vel, status]
+  - id: control_sink
+    path: ../build/modules/chassis/unitree_g1_dora_node/g1_control_replay_fixture
+    args: --sink
+    inputs:
+      cmd_vel: pure_pursuit/cmd_vel
+      status: pure_pursuit/status

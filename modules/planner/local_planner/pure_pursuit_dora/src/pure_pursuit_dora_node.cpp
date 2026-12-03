@@ -17,6 +17,10 @@
  * 输出:
  *   cmd_vel   → mickrobotx4/cmd_vel
  *              格式: { "linear":{"x":...}, "angular":{"z":...} }
+ *
+ * --state-config FILE 显式启用统一里程计校验模式：
+ *   navigation_state / state_status / path / timer → cmd_vel / status。
+ * 此模式忽略旧 pose/Odometry，失效时停止使用缓存状态；详见 doc/g1_odometry.md。
  */
 
 #include <iostream>
@@ -24,9 +28,14 @@
 #include <vector>
 #include <cmath>
 #include <optional>
+#include <chrono>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
 
 #include <nlohmann/json.hpp>
 #include "pure_pursuit/pure_pursuit_component.hpp"
+#include "pure_pursuit/odometry_guard.hpp"
 
 extern "C" {
 #include "node_api.h"
@@ -34,6 +43,16 @@ extern "C" {
 
 using json = nlohmann::json;
 using namespace pure_pursuit;
+
+struct OutputFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+static std::int64_t wallNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+static std::int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // =====================================================================
 //  辅助：四元数 → yaw
@@ -86,18 +105,26 @@ static void computePathYawAndCurvature(
 // =====================================================================
 class PurePursuitDoraNode {
 public:
-    explicit PurePursuitDoraNode(void* dora_context)
-        : dora_context_(dora_context), planner_(config_) {}
+    explicit PurePursuitDoraNode(void* dora_context,
+                                 std::optional<OdometryGuardConfig> guard_config = std::nullopt)
+        : dora_context_(dora_context), planner_(config_),
+          guard_(guard_config ? std::make_unique<OdometryGuard>(*guard_config) : nullptr) {}
 
     void run() {
         std::cout << "[PurePursuit] event loop started" << std::endl;
+        if (guard_) guardStatus("waiting", "waiting_for_state_and_path");
 
         while (true) {
             void* event = dora_next_event(dora_context_);
             if (!event) {
+                if (guard_) {
+                    haltGuard("event_stream_closed", true);
+                    throw std::runtime_error("unexpected end of Dora events");
+                }
                 std::cerr << "[PurePursuit] unexpected end of dora events" << std::endl;
                 break;
             }
+            const auto owned_event = std::unique_ptr<void, decltype(&free_dora_event)>(event, free_dora_event);
 
             DoraEventType type = read_dora_event_type(event);
 
@@ -116,24 +143,100 @@ public:
                     handlePath(data, data_len);
                 } else if (topic == "goal") {
                     handleGoal(data, data_len);
-                } else if (topic == "pose") {
+                } else if (topic == "navigation_state" && guard_) {
+                    handleNavigationState(data, data_len);
+                } else if (topic == "state_status" && guard_) {
+                    handleSourceStatus(data, data_len);
+                } else if (topic == "pose" && !guard_) {
                     handlePose(data, data_len);
-                } else if (topic == "Odometry") {
+                } else if (topic == "Odometry" && !guard_) {
                     handleOdometry(data, data_len);
                 } else if (topic == "timer") {
                     handleTimer();
                 }
             } else if (type == DoraEventType_Stop) {
+                if (guard_) haltGuard("node_stopped", true);
                 std::cout << "[PurePursuit] stop event received" << std::endl;
-                free_dora_event(event);
                 break;
+            } else if (guard_ && type == DoraEventType_InputClosed) {
+                // Conservative guarded mode: every configured upstream must remain alive.
+                haltGuard("input_closed", true);
+                break;
+            } else if (guard_ && type == DoraEventType_Error) {
+                haltGuard("event_stream_error", true);
+                throw std::runtime_error("Dora event stream error");
             }
-
-            free_dora_event(event);
         }
     }
 
 private:
+    void guardStatus(const std::string& state, const std::string& reason) {
+        if (!guard_) return;
+        json snapshot = nullptr;
+        if (guard_seen_state_) {
+            const auto& s = guard_->state();
+            snapshot = {{"seq", s.seq}, {"pose", {{"x", s.pose.x}, {"y", s.pose.y}, {"yaw", s.pose.yaw}}},
+                        {"vx", s.vx}};
+        }
+        const json value = {{"state", state}, {"reason", reason},
+                            {"mode", "guarded_odometry"}, {"last_accepted_state", snapshot}};
+        const auto text = value.dump();
+        if (text == previous_guard_status_) return;
+        if (dora_send_output(dora_context_, "status", 6, text.data(), text.size()) != 0)
+            throw OutputFailure("Dora status output failed");
+        previous_guard_status_ = text;
+    }
+
+    void haltGuard(std::string reason, bool stopped = false) {
+        guard_->Invalidate(reason);
+        pose_received_ = velocity_received_ = false;
+        planner_.reset();
+        publishCmdVel(0.0, 0.0);
+        guardStatus(stopped ? "stopped" : "blocked", reason);
+    }
+
+    void handleNavigationState(const char* data, size_t len) {
+        try {
+            const auto value = json::parse(data, data + len);
+            if (!guard_->Accept(value, wallNs(), steadyNs())) {
+                haltGuard(guard_->reason());
+                return;
+            }
+            const auto& s = guard_->state();
+            current_pose_ = s.pose;
+            current_vx_ = s.vx;
+            pose_received_ = velocity_received_ = guard_seen_state_ = true;
+            guardStatus("ready", "validated_odometry");
+        } catch (const OutputFailure&) { throw; }
+        catch (const std::exception&) { haltGuard("invalid_navigation_state"); }
+    }
+
+    void handleSourceStatus(const char* data, size_t len) {
+        try {
+            guard_->AcceptStatus(json::parse(data, data + len));
+            if (!guard_->Ready(steadyNs())) haltGuard(guard_->reason());
+        } catch (const OutputFailure&) { throw; }
+        catch (const std::exception&) { haltGuard("invalid_source_status"); }
+    }
+
+    void handleGuardedPath(const json& value) {
+        if (value.at("header").at("frame_id") != guard_->config().parent_frame)
+            throw std::invalid_argument("path frame mismatch");
+        const auto& poses = value.at("poses");
+        if (!poses.is_array() || poses.empty()) throw std::invalid_argument("empty path");
+        std::vector<double> x, y, yaw, curvature;
+        for (const auto& point : poses) {
+            if (!point.at("x").is_number() || !point.at("y").is_number())
+                throw std::invalid_argument("nonnumeric path point");
+            const double px = point.at("x").get<double>(), py = point.at("y").get<double>();
+            if (!std::isfinite(px) || !std::isfinite(py)) throw std::invalid_argument("nonfinite path point");
+            x.push_back(px); y.push_back(py);
+        }
+        computePathYawAndCurvature(x, y, yaw, curvature);
+        cx_.swap(x); cy_.swap(y); cyaw_.swap(yaw); ck_.swap(curvature);
+        planner_.reset();
+        path_received_ = true;
+    }
     // ------------------------------------------------------------------
     //  输入处理：path
     //  格式: { "header":{...}, "poses":[{"x":...,"y":...}, ...] }
@@ -142,6 +245,8 @@ private:
     void handlePath(const char* data, size_t len) {
         try {
             json j = json::parse(std::string(data, len));
+
+            if (guard_) { handleGuardedPath(j); return; }
 
             if (!j.contains("poses") || j["poses"].empty()) {
                 std::cerr << "[PurePursuit] received empty path, ignored" << std::endl;
@@ -164,7 +269,12 @@ private:
 
             std::cout << "[PurePursuit] new path received, "
                       << cx_.size() << " waypoints" << std::endl;
-        } catch (const std::exception& e) {
+        } catch (const OutputFailure&) { throw; }
+        catch (const std::exception& e) {
+            if (guard_) {
+                cx_.clear(); cy_.clear(); cyaw_.clear(); ck_.clear(); path_received_ = false;
+                haltGuard("invalid_path");
+            }
             std::cerr << "[PurePursuit] path parse error: " << e.what() << std::endl;
         }
     }
@@ -234,12 +344,24 @@ private:
     //  定时器触发：执行控制计算并发布 cmd_vel
     // ------------------------------------------------------------------
     void handleTimer() {
+        if (guard_) {
+            if (!guard_->Ready(steadyNs())) { haltGuard(guard_->reason()); return; }
+            if (!path_received_) {
+                publishCmdVel(0.0, 0.0);
+                guardStatus("waiting", "waiting_for_path");
+                return;
+            }
+            // Pose and velocity always come from the same accepted sample.
+            current_pose_ = guard_->state().pose;
+            current_vx_ = guard_->state().vx;
+        }
         // 三路数据均就绪才开始控制
         if (!path_received_ || !pose_received_ || !velocity_received_) return;
 
         // 已到达终点：持续发停车指令，不再计算
         if (planner_.isGoalReached()) {
             publishCmdVel(0.0, 0.0);
+            if (guard_) guardStatus("goal_reached", "goal_reached");
             return;
         }
 
@@ -247,7 +369,13 @@ private:
             cx_, cy_, cyaw_, ck_,
             current_pose_, current_vx_);
 
+        if (guard_ && (!std::isfinite(v) || !std::isfinite(w))) {
+            haltGuard("invalid_control_output");
+            return;
+        }
+
         publishCmdVel(v, w);
+        if (guard_) guardStatus(planner_.isGoalReached() ? "goal_reached" : "active", "validated_odometry");
     }
 
     // ------------------------------------------------------------------
@@ -271,6 +399,7 @@ private:
             const_cast<char*>(payload.c_str()), payload.length());
 
         if (rc != 0) {
+            if (guard_) throw OutputFailure("Dora cmd_vel output failed");
             std::cerr << "[PurePursuit] dora_send_output failed (rc=" << rc << ")" << std::endl;
         }
     }
@@ -282,6 +411,9 @@ private:
 
     PurePursuitConfig    config_;
     PurePursuitComponent planner_;
+    std::unique_ptr<OdometryGuard> guard_;
+    bool guard_seen_state_ = false;
+    std::string previous_guard_status_;
 
     // 路径数据
     std::vector<double> cx_, cy_, cyaw_, ck_;
@@ -299,19 +431,41 @@ private:
 // =====================================================================
 //  main
 // =====================================================================
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--help") {
+        std::cout << "Pure Pursuit: optional --state-config FILE for atomic guarded Odometry.\n"
+                     "Guarded inputs: navigation_state, state_status, path, optional goal, timer.\n";
+        return 0;
+    }
     std::cout << "[PurePursuit] Dora node starting..." << std::endl;
-
-    void* dora_context = init_dora_context_from_env();
-    if (!dora_context) {
-        std::cerr << "[PurePursuit] failed to initialize dora context" << std::endl;
+    void* dora_context = nullptr;
+    bool guarded_mode = false;
+    try {
+        std::optional<OdometryGuardConfig> guard_config;
+        if (argc != 1) {
+            if (argc != 3 || std::string(argv[1]) != "--state-config")
+                throw std::invalid_argument("expected --state-config FILE or --help");
+            std::ifstream file(argv[2]);
+            if (!file) throw std::runtime_error("cannot open state config");
+            guard_config = OdometryGuardConfig::FromJson(json::parse(file));
+            guarded_mode = true;
+        }
+        dora_context = init_dora_context_from_env();
+        if (!dora_context) throw std::runtime_error("failed to initialize Dora context");
+        PurePursuitDoraNode node(dora_context, guard_config);
+        node.run();
+        free_dora_context(dora_context);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "[PurePursuit] " << error.what() << std::endl;
+        if (dora_context && guarded_mode) {
+            // A diagnostic-port failure must not leave the last delivered command
+            // nonzero. Try the command port independently, then still fail visibly.
+            constexpr char zero[] = "{\"linear\":{\"x\":0.0},\"angular\":{\"z\":0.0}}";
+            if (dora_send_output(dora_context, "cmd_vel", 7, zero, sizeof(zero) - 1) != 0)
+                std::cerr << "[PurePursuit] best-effort zero command also failed" << std::endl;
+        }
+        if (dora_context) free_dora_context(dora_context);
         return 1;
     }
-
-    PurePursuitDoraNode node(dora_context);
-    node.run();
-
-    free_dora_context(dora_context);
-    std::cout << "[PurePursuit] Dora node exiting" << std::endl;
-    return 0;
 }

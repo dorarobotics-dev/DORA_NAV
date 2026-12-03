@@ -1,0 +1,9 @@
+# Explicitly synthetic samples, not a recording from a G1.
+source: replay
+frame_id: g1_odom
+child_frame_id: g1_base
+velocity_frame: body
+sample_timeout_s: 0.5
+replay:
+  file: ../examples/odometry.jsonl
+  period_s: 0.1

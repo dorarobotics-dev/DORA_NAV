@@ -1,0 +1,2 @@
+{"stamp":{"sec":123,"nanosec":0},"position":[1.0,2.0,0.8],"velocity":[0.2,0.0,0.0],"imu_state":{"quaternion":[1.0,0.0,0.0,0.0],"gyroscope":[0.0,0.0,0.0]}}
+{"stamp":{"sec":123,"nanosec":100000000},"position":[1.02,2.0,0.8],"velocity":[0.2,0.0,0.0],"imu_state":{"quaternion":[1.0,0.0,0.0,0.0],"gyroscope":[0.0,0.0,0.0]}}
